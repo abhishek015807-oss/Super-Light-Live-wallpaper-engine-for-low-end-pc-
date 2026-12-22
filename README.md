@@ -1,5 +1,11 @@
 # LE LIVE
 
+[![Build](https://github.com/abhishek015807-oss/Super-Light-Live-wallpaper-engine-for-low-end-pc-/actions/workflows/build.yml/badge.svg)](https://github.com/abhishek015807-oss/Super-Light-Live-wallpaper-engine-for-low-end-pc-/actions/workflows/build.yml)
+[![Release](https://img.shields.io/github/v/release/abhishek015807-oss/Super-Light-Live-wallpaper-engine-for-low-end-pc-?style=flat-square&color=00b8d4)](https://github.com/abhishek015807-oss/Super-Light-Live-wallpaper-engine-for-low-end-pc-/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-3b82f6?style=flat-square)](https://github.com/abhishek015807-oss/Super-Light-Live-wallpaper-engine-for-low-end-pc-/releases/latest)
+[![Size](https://img.shields.io/badge/binary-317%20KB-22c55e?style=flat-square)](https://github.com/abhishek015807-oss/Super-Light-Live-wallpaper-engine-for-low-end-pc-/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-a855f7?style=flat-square)](LICENSE)
+
 ```text
  ██╗     ███████╗    ██╗     ██╗██╗   ██╗███████╗
  ██║     ██╔════╝    ██║     ██║██║   ██║██╔════╝
@@ -11,6 +17,8 @@
 ```
 
 An ultra-lightweight live wallpaper engine for **Windows 10 & Windows 11 (64-bit)** built in pure C++ with Win32, Direct3D 11, Media Foundation, and WIC.
+
+**[Download `lelive.exe` (Latest Release)](https://github.com/abhishek015807-oss/Super-Light-Live-wallpaper-engine-for-low-end-pc-/releases/latest)**
 
 - **Single ~317 KB standalone `.exe`** — zero installer, zero external DLLs, zero VCRedist, zero Electron/WebView2/Chromium, zero bundled ffmpeg.
 - **Built for weaker PCs** — hardware-accelerated decoding via DXGI/D3D11, event-driven auto-pause (fullscreen, maximized windows, battery/saver, lock screen, RDP, low free RAM), and automatic working-set trimming.
