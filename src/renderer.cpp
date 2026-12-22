@@ -25,7 +25,12 @@ static void safe_release(T*& p) {
 
 class MediaEngineNotify final : public IMFMediaEngineNotify {
 public:
-    MediaEngineNotify(HWND hwnd, UINT msg) : hwnd_(hwnd), msg_(msg) {}
+    MediaEngineNotify(HWND hwnd, UINT msg) : hwnd_(hwnd), msg_(msg) {
+        InitializeCriticalSection(&cs_);
+    }
+    ~MediaEngineNotify() {
+        DeleteCriticalSection(&cs_);
+    }
 
     ULONG STDMETHODCALLTYPE AddRef() override {
         return static_cast<ULONG>(InterlockedIncrement(&refs_));
@@ -49,21 +54,28 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE EventNotify(DWORD event, DWORD_PTR param1, DWORD) override {
-        HWND h = hwnd_;
-        UINT m = msg_;
+        HWND h = nullptr;
+        UINT m = 0;
+        EnterCriticalSection(&cs_);
+        h = hwnd_;
+        m = msg_;
         if (h && m && IsWindow(h)) {
             PostMessageW(h, m, static_cast<WPARAM>(event), static_cast<LPARAM>(param1));
         }
+        LeaveCriticalSection(&cs_);
         return S_OK;
     }
 
     void detach() {
+        EnterCriticalSection(&cs_);
         hwnd_ = nullptr;
         msg_ = 0;
+        LeaveCriticalSection(&cs_);
     }
 
 private:
     volatile LONG refs_ = 1;
+    CRITICAL_SECTION cs_{};
     HWND hwnd_ = nullptr;
     UINT msg_ = 0;
 };
@@ -317,6 +329,11 @@ void Renderer::unload_media() {
     if (media_engine_) {
         media_engine_->Shutdown();
         safe_release(media_engine_);
+    }
+    // Drain any queued events from the previous video so they never affect the next one.
+    if (notify_hwnd_ && media_event_msg_ && IsWindow(notify_hwnd_)) {
+        MSG stale{};
+        while (PeekMessageW(&stale, notify_hwnd_, media_event_msg_, media_event_msg_, PM_REMOVE)) {}
     }
     safe_release(img_tex_);
     release_video_processor();
@@ -638,10 +655,14 @@ bool Renderer::blit_texture_to_output(ID3D11Texture2D* src_tex, UINT src_w, UINT
                               static_cast<FitMode>(settings_.fit), &src_norm, &dst_rect);
 
             RECT src_rect{};
-            src_rect.left = static_cast<LONG>(std::lround(src_norm.left * src_w));
-            src_rect.top = static_cast<LONG>(std::lround(src_norm.top * src_h));
-            src_rect.right = static_cast<LONG>(std::lround(src_norm.right * src_w));
-            src_rect.bottom = static_cast<LONG>(std::lround(src_norm.bottom * src_h));
+            src_rect.left = std::clamp(static_cast<LONG>(std::lround(src_norm.left * src_w)), 0L, static_cast<LONG>(src_w));
+            src_rect.top = std::clamp(static_cast<LONG>(std::lround(src_norm.top * src_h)), 0L, static_cast<LONG>(src_h));
+            src_rect.right = std::clamp(static_cast<LONG>(std::lround(src_norm.right * src_w)), src_rect.left + 1L, static_cast<LONG>(src_w));
+            src_rect.bottom = std::clamp(static_cast<LONG>(std::lround(src_norm.bottom * src_h)), src_rect.top + 1L, static_cast<LONG>(src_h));
+            dst_rect.left = std::clamp(dst_rect.left, 0L, static_cast<LONG>(out.width));
+            dst_rect.top = std::clamp(dst_rect.top, 0L, static_cast<LONG>(out.height));
+            dst_rect.right = std::clamp(dst_rect.right, dst_rect.left + 1L, static_cast<LONG>(out.width));
+            dst_rect.bottom = std::clamp(dst_rect.bottom, dst_rect.top + 1L, static_cast<LONG>(out.height));
 
             RECT full_dst{0, 0, static_cast<LONG>(out.width), static_cast<LONG>(out.height)};
             D3D11_VIDEO_COLOR bg{};
@@ -823,6 +844,11 @@ bool Renderer::load_image(const Settings& s, wchar_t* err_out, size_t err_cap) {
     // Animated GIF / WebP: guard memory budget on low-RAM PCs (cap decoded frame cache at ~128 MB).
     frame0->Release();
     size_t frame_bytes = static_cast<size_t>(canvas_w) * canvas_h * 4;
+    if (frame_bytes > 64ULL * 1024ULL * 1024ULL) {
+        decoder->Release();
+        if (err_out) wcscpy_s(err_out, err_cap, L"Animated image frame dimensions exceed memory limit");
+        return false;
+    }
     size_t max_frames = std::max<size_t>(1, (128ULL * 1024ULL * 1024ULL) / frame_bytes);
     UINT count = std::min<UINT>(frame_count, static_cast<UINT>(max_frames));
 
@@ -866,11 +892,13 @@ bool Renderer::load_image(const Settings& s, wchar_t* err_out, size_t err_cap) {
         gf.delay_ms = ms;
         gif_frames_.push_back(std::move(gf));
 
-        if (disposal == 2) {
-            for (UINT y = 0; y < fh && (top + y) < canvas_h; ++y) {
-                uint8_t* row = canvas.data() + static_cast<size_t>(top + y) * canvas_w * 4;
-                UINT clear_w = std::min(fw, canvas_w > left ? canvas_w - left : 0);
-                memset(row + left * 4, 0, static_cast<size_t>(clear_w) * 4);
+        if (disposal == 2 && left < canvas_w) {
+            UINT clear_w = std::min(fw, canvas_w - left);
+            if (clear_w > 0) {
+                for (UINT y = 0; y < fh && (top + y) < canvas_h; ++y) {
+                    uint8_t* row = canvas.data() + static_cast<size_t>(top + y) * canvas_w * 4;
+                    memset(row + static_cast<size_t>(left) * 4, 0, static_cast<size_t>(clear_w) * 4);
+                }
             }
         } else if (disposal == 3 && !prev_canvas.empty()) {
             canvas = prev_canvas;

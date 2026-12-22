@@ -152,10 +152,11 @@ static BOOL CALLBACK enum_occlusion_cb(HWND hwnd, LPARAM lparam) {
             ctx->any_fullscreen = true;
             ctx->covered[i] = 1;
         } else if (ctx->check_maximized && (is_zoomed || covers_monitor(wr, mon, 12))) {
-            // Allow taskbar gap at bottom/sides (~80px) for normal maximized windows.
-            RECT work_check = wr;
+            // Allow taskbar gap at bottom/sides for normal maximized windows,
+            // while ignoring 1px invisible DWM shadow bleed from another monitor.
             int mon_w = mon.right - mon.left;
             int mon_h = mon.bottom - mon.top;
+            if (mon_w <= 0 || mon_h <= 0) continue;
             int ov_l = wr.left > mon.left ? wr.left : mon.left;
             int ov_t = wr.top > mon.top ? wr.top : mon.top;
             int ov_r = wr.right < mon.right ? wr.right : mon.right;
@@ -163,8 +164,7 @@ static BOOL CALLBACK enum_occlusion_cb(HWND hwnd, LPARAM lparam) {
             if (ov_r > ov_l && ov_b > ov_t) {
                 double frac = static_cast<double>(ov_r - ov_l) * static_cast<double>(ov_b - ov_t) /
                               (static_cast<double>(mon_w) * static_cast<double>(mon_h));
-                if (is_zoomed || frac >= 0.90) {
-                    (void)work_check;
+                if ((is_zoomed && frac >= 0.50) || frac >= 0.90) {
                     ctx->covered[i] = 1;
                 }
             }

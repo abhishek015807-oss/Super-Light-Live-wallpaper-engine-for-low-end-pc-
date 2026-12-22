@@ -29,11 +29,13 @@ void log_init(bool enabled) {
 }
 
 void log_close() {
+    if (g_cs_init) EnterCriticalSection(&g_log_cs);
     if (g_log_file != INVALID_HANDLE_VALUE) {
         CloseHandle(g_log_file);
         g_log_file = INVALID_HANDLE_VALUE;
     }
     g_enabled = false;
+    if (g_cs_init) LeaveCriticalSection(&g_log_cs);
 }
 
 void log_msg(const wchar_t* fmt, ...) {

@@ -204,13 +204,13 @@ void desktop_restore_wallpaper(const DesktopTarget& target) {
         RedrawWindow(target.progman, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
+    if (target.def_view && IsWindow(target.def_view)) {
+        RedrawWindow(target.def_view, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
     if (target.worker_w && IsWindow(target.worker_w)) {
         RedrawWindow(target.worker_w, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-    }
-    wchar_t wall[MAX_PATH]{};
-    if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, ARRAYSIZE(wall), wall, 0) && wall[0]) {
-        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, wall, SPIF_SENDCHANGE);
     }
 }
 

@@ -64,7 +64,7 @@ bool optimize_default_output_path(const wchar_t* input_path, OptimizeProfile pro
     if (slash) base = slash + 1;
 
     wchar_t stem[MAX_PATH]{};
-    wcscpy_s(stem, base);
+    wcsncpy_s(stem, base, _TRUNCATE);
     wchar_t* dot = wcsrchr(stem, L'.');
     if (dot) *dot = L'\0';
 
@@ -120,8 +120,10 @@ static bool probe_reader_info(IMFSourceReader* reader, VideoProbeInfo* info) {
         aud->Release();
     }
 
-    if (info->duration_sec > 0.01 && info->file_bytes > 0) {
-        info->bitrate_kbps = static_cast<uint32_t>((info->file_bytes * 8.0) / (info->duration_sec * 1000.0));
+    if (info->duration_sec > 0.05 && info->file_bytes > 0) {
+        double kbps = (static_cast<double>(info->file_bytes) * 8.0) / (info->duration_sec * 1000.0);
+        if (kbps > 500000.0) kbps = 500000.0;
+        info->bitrate_kbps = static_cast<uint32_t>(kbps);
     }
     return info->width > 0 && info->height > 0;
 }
@@ -218,8 +220,8 @@ static void compute_target_params(const VideoProbeInfo& src, const OptimizeOptio
 
     // Don't bloat a video that already had a lower bitrate than our target.
     if (src.bitrate_kbps > 300) {
-        uint32_t src_bps = src.bitrate_kbps * 1000u;
-        if (bps > src_bps) bps = src_bps;
+        uint64_t src_bps64 = static_cast<uint64_t>(src.bitrate_kbps) * 1000ULL;
+        if (src_bps64 < bps) bps = static_cast<uint32_t>(src_bps64);
     }
     *dst_bps = bps;
 }
@@ -257,7 +259,10 @@ static bool configure_writer(const wchar_t* tmp_path, uint32_t w, uint32_t h,
                              IMFSinkWriter** writer_out, DWORD* stream_out,
                              wchar_t* err_out, size_t err_cap) {
     IMFAttributes* wattr = nullptr;
-    if (FAILED(MFCreateAttributes(&wattr, 4)) || !wattr) return false;
+    if (FAILED(MFCreateAttributes(&wattr, 4)) || !wattr) {
+        if (err_out) wcscpy_s(err_out, err_cap, L"MFCreateAttributes failed");
+        return false;
+    }
     wattr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
     wattr->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
     if (hw_encode) {
@@ -301,7 +306,12 @@ static bool configure_writer(const wchar_t* tmp_path, uint32_t w, uint32_t h,
     }
 
     IMFMediaType* in_t = nullptr;
-    MFCreateMediaType(&in_t);
+    hr = MFCreateMediaType(&in_t);
+    if (FAILED(hr) || !in_t) {
+        if (err_out) wcscpy_s(err_out, err_cap, L"MFCreateMediaType(NV12) failed");
+        safe_release(*writer_out);
+        return false;
+    }
     in_t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     in_t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
     in_t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
@@ -354,8 +364,11 @@ OptimizeResult optimize_video(const wchar_t* input_path, const OptimizeOptions& 
         return res;
     }
 
-    wchar_t tmp_path[MAX_PATH * 2]{};
-    swprintf_s(tmp_path, L"%s.tmp.mp4", res.out_path);
+    wchar_t tmp_path[MAX_PATH * 2 + 16]{};
+    if (swprintf_s(tmp_path, L"%s.tmp.mp4", res.out_path) <= 0) {
+        wcscpy_s(res.error, L"Output path is too long");
+        return res;
+    }
     DeleteFileW(tmp_path);
 
     HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -447,6 +460,8 @@ OptimizeResult optimize_video(const wchar_t* input_path, const OptimizeOptions& 
         const LONGLONG total_dur = static_cast<LONGLONG>(probe.duration_sec * 10000000.0);
         LONGLONG next_pts = 0;
         LONGLONG out_index = 0;
+        LONGLONG first_ts = 0;
+        bool have_first_ts = false;
         int last_pct = -1;
         ULONGLONG last_cb = 0;
 
@@ -467,8 +482,15 @@ OptimizeResult optimize_video(const wchar_t* input_path, const OptimizeOptions& 
             }
             if (!sample) continue;
 
+            if (!have_first_ts) {
+                first_ts = sample_ts;
+                have_first_ts = true;
+            }
+            LONGLONG rel_ts = sample_ts - first_ts;
+            if (rel_ts < 0) rel_ts = 0;
+
             // Clean FPS decimation (e.g. 60fps -> 30fps drops every other frame smoothly).
-            if (out_index == 0 || sample_ts + half_step >= next_pts) {
+            if (out_index == 0 || rel_ts + half_step >= next_pts) {
                 LONGLONG out_ts = out_index * frame_dur;
                 sample->SetSampleTime(out_ts);
                 sample->SetSampleDuration(frame_dur);
@@ -484,7 +506,7 @@ OptimizeResult optimize_video(const wchar_t* input_path, const OptimizeOptions& 
                 if (progress_cb) {
                     ULONGLONG now = GetTickCount64();
                     int pct = (total_dur > 0)
-                        ? std::clamp(static_cast<int>((sample_ts * 100) / total_dur), 0, 99)
+                        ? std::clamp(static_cast<int>((rel_ts * 100) / total_dur), 0, 99)
                         : 0;
                     if (pct != last_pct && (now - last_cb >= 120 || pct >= 99)) {
                         last_pct = pct;

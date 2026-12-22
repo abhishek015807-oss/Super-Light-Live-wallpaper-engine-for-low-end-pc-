@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <new>
 #include <vector>
 
 namespace lelive {
@@ -37,9 +38,17 @@ static constexpr UINT_PTR kTimerReattach = 3;
 static constexpr UINT_PTR kTimerTrim = 4;
 
 struct IpcSyncPacket {
-    const IpcRequest* req = nullptr;
-    IpcResponse* resp = nullptr;
+    volatile LONG refs = 2;
+    IpcRequest req{};
+    IpcResponse resp{};
     HANDLE done = nullptr;
+
+    void release() {
+        if (InterlockedDecrement(&refs) == 0) {
+            if (done) CloseHandle(done);
+            delete this;
+        }
+    }
 };
 
 struct DaemonState {
@@ -181,7 +190,11 @@ static bool rebuild_hosts(DaemonState* d) {
         d->host_rects.push_back(rc);
     }
 
-    return d->renderer.set_outputs(d->host_hwnds, d->host_rects, d->settings.scale_pct);
+    if (!d->renderer.set_outputs(d->host_hwnds, d->host_rects, d->settings.scale_pct)) {
+        destroy_hosts(d);
+        return false;
+    }
+    return true;
 }
 
 static void apply_pause_state(DaemonState* d) {
@@ -200,8 +213,10 @@ static void apply_pause_state(DaemonState* d) {
             KillTimer(d->ctrl_hwnd, kTimerTrim);
             d->trim_scheduled = false;
         }
-        uint32_t next_ms = d->renderer.tick();
-        schedule_frame_timer(d, next_ms);
+        if (was_paused || d->current_frame_interval_ms == 0) {
+            uint32_t next_ms = d->renderer.tick();
+            schedule_frame_timer(d, next_ms);
+        }
     }
 }
 
@@ -211,12 +226,22 @@ static void evaluate_power(DaemonState* d) {
 }
 
 static bool apply_settings_and_load(DaemonState* d, const Settings& s, wchar_t* err, size_t err_cap) {
+    if (wcsncmp(s.file, L"test:", 5) != 0) {
+        DWORD attrs = GetFileAttributesW(s.file);
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (err) swprintf_s(err, err_cap, L"File not found: %s", s.file);
+            return false;
+        }
+    }
+
+    Settings prev = d->settings;
     bool need_hosts = d->host_hwnds.empty() ||
                       d->settings.monitor != s.monitor ||
                       d->settings.scale_pct != s.scale_pct;
     d->settings = s;
     if (need_hosts) {
         if (!rebuild_hosts(d)) {
+            d->settings = prev;
             if (err) wcscpy_s(err, err_cap, L"Failed to attach desktop host window");
             return false;
         }
@@ -224,12 +249,17 @@ static bool apply_settings_and_load(DaemonState* d, const Settings& s, wchar_t* 
 
     bool ok = d->renderer.load_media(d->settings, err, err_cap);
     if (!ok) {
+        d->settings = prev;
         schedule_frame_timer(d, 0);
         return false;
     }
 
     config_save_active(d->settings);
     d->user_paused = false;
+    if (d->trim_scheduled) {
+        KillTimer(d->ctrl_hwnd, kTimerTrim);
+        d->trim_scheduled = false;
+    }
     evaluate_power(d);
     if (d->renderer.info().kind == ActiveKind::Video) {
         // Trim cold demuxer/MF startup pages shortly after video begins playing.
@@ -303,15 +333,38 @@ static void ipc_callback(const IpcRequest& req, IpcResponse* resp, void* ctx) {
         return;
     }
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    IpcSyncPacket pkt{&req, resp, done};
-    if (!PostMessageW(d->ctrl_hwnd, WM_APP_IPC, 0, reinterpret_cast<LPARAM>(&pkt))) {
-        if (done) CloseHandle(done);
+    if (!done) {
+        resp->ok = 0;
+        wcscpy_s(resp->message, L"event alloc failed");
+        return;
+    }
+    auto* pkt = new (std::nothrow) IpcSyncPacket();
+    if (!pkt) {
+        CloseHandle(done);
+        resp->ok = 0;
+        wcscpy_s(resp->message, L"out of memory");
+        return;
+    }
+    pkt->req = req;
+    pkt->resp.magic = kIpcMagic;
+    pkt->done = done;
+
+    if (!PostMessageW(d->ctrl_hwnd, WM_APP_IPC, 0, reinterpret_cast<LPARAM>(pkt))) {
+        pkt->release();
+        pkt->release();
         resp->ok = 0;
         wcscpy_s(resp->message, L"dispatch failed");
         return;
     }
-    WaitForSingleObject(done, 10000);
-    CloseHandle(done);
+
+    DWORD wait = WaitForSingleObject(pkt->done, 10000);
+    if (wait == WAIT_OBJECT_0) {
+        *resp = pkt->resp;
+    } else {
+        resp->ok = 0;
+        wcscpy_s(resp->message, L"daemon timed out");
+    }
+    pkt->release();
 }
 
 static LRESULT CALLBACK host_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -340,10 +393,16 @@ static LRESULT CALLBACK ctrl_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_APP_IPC: {
         auto* pkt = reinterpret_cast<IpcSyncPacket*>(lp);
-        if (pkt && pkt->req && pkt->resp && d) {
-            handle_ipc_on_main_thread(d, *pkt->req, pkt->resp);
+        if (pkt) {
+            if (d) {
+                handle_ipc_on_main_thread(d, pkt->req, &pkt->resp);
+            } else {
+                pkt->resp.ok = 0;
+                wcscpy_s(pkt->resp.message, L"daemon shutting down");
+            }
+            if (pkt->done) SetEvent(pkt->done);
+            pkt->release();
         }
-        if (pkt && pkt->done) SetEvent(pkt->done);
         return 0;
     }
     case WM_APP_MEDIA:
@@ -465,6 +524,7 @@ static int run_daemon(bool restore_last, bool debug) {
                                   0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
     if (!d.ctrl_hwnd) {
         log_msg(L"daemon: failed to create ctrl hwnd err=%lu", GetLastError());
+        g_daemon = nullptr;
         if (com_ok) CoUninitialize();
         log_close();
         CloseHandle(mutex);
@@ -474,7 +534,9 @@ static int run_daemon(bool restore_last, bool debug) {
     WTSRegisterSessionNotification(d.ctrl_hwnd, NOTIFY_FOR_THIS_SESSION);
 
     if (!d.renderer.init(d.ctrl_hwnd, WM_APP_MEDIA)) {
+        WTSUnRegisterSessionNotification(d.ctrl_hwnd);
         DestroyWindow(d.ctrl_hwnd);
+        g_daemon = nullptr;
         if (com_ok) CoUninitialize();
         log_close();
         CloseHandle(mutex);
@@ -593,9 +655,7 @@ static const wchar_t* active_kind_name(uint32_t kind) {
 static void print_status(const IpcResponse& r) {
     wchar_t reasons[128]{};
     pause_reason_to_text(r.pause_reason, reasons, ARRAYSIZE(reasons));
-    wprintf(L"LE LIVE status : %s%s\n",
-            r.paused ? L"PAUSED" : L"PLAYING",
-            r.paused ? L"" : L"");
+    wprintf(L"LE LIVE status : %s\n", r.paused ? L"PAUSED" : L"PLAYING");
     if (r.paused) wprintf(L"Pause reason   : %s\n", reasons);
     wprintf(L"File           : %s\n", r.file[0] ? r.file : L"(none)");
     wprintf(L"Kind           : %s (%ux%u)\n", active_kind_name(r.active_kind), r.width, r.height);
@@ -808,8 +868,17 @@ static int parse_and_send_set(const wchar_t* raw_path, int argc, wchar_t** argv,
             s.volume = 0;
         } else if (wcscmp(flag, L"--monitor") == 0) {
             const wchar_t* v = need_val(); if (!v) return 1;
-            if (_wcsicmp(v, L"all") == 0) s.monitor = -1;
-            else s.monitor = _wtoi(v);
+            if (_wcsicmp(v, L"all") == 0) {
+                s.monitor = -1;
+            } else {
+                wchar_t* endp = nullptr;
+                long idx = wcstol(v, &endp, 10);
+                if (!endp || *endp != L'\0' || idx < 0 || idx > 32) {
+                    fwprintf(stderr, L"Error: --monitor must be 'all' or a non-negative monitor index\n");
+                    return 1;
+                }
+                s.monitor = static_cast<int32_t>(idx);
+            }
         } else if (wcscmp(flag, L"--pause-fullscreen") == 0) {
             const wchar_t* v = need_val(); if (!v) return 1;
             if (!parse_on_off(v, &s.pause_fullscreen)) { fwprintf(stderr, L"Error: expected on|off\n"); return 1; }
@@ -981,6 +1050,7 @@ static void print_rgb_gradient_line(const wchar_t* line, int indent) {
         int r = static_cast<int>(stops[idx].r + (stops[idx + 1].r - stops[idx].r) * frac + 0.5);
         int g = static_cast<int>(stops[idx].g + (stops[idx + 1].g - stops[idx].g) * frac + 0.5);
         int b = static_cast<int>(stops[idx].b + (stops[idx + 1].b - stops[idx].b) * frac + 0.5);
+        if (pos + 32 >= ARRAYSIZE(out)) break;
         int n = swprintf_s(out + pos, ARRAYSIZE(out) - pos, L"\x1b[1;38;2;%d;%d;%dm%lc", r, g, b, ch);
         if (n > 0) pos += static_cast<size_t>(n);
     }
@@ -1375,18 +1445,21 @@ static int pick_with_arrows(const wchar_t* title, const std::vector<std::wstring
         print_box_top(title);
         for (size_t i = 0; i < labels.size(); ++i) {
             bool active = (static_cast<int>(i) == sel);
+            wchar_t lbl[60]{};
+            wcsncpy_s(lbl, labels[i].c_str(), 58);
+            if (labels[i].size() > 58) wcscpy_s(lbl + 55, 4, L"...");
             wchar_t row[512]{};
             if (active) {
                 if (g_ansi) {
-                    swprintf_s(row, L"\x1b[48;2;20;52;86;1;38;2;0;229;255m > %-59s\x1b[0m", labels[i].c_str());
+                    swprintf_s(row, L"\x1b[48;2;20;52;86;1;38;2;0;229;255m > %-59s\x1b[0m", lbl);
                 } else {
-                    swprintf_s(row, L" > %-59s", labels[i].c_str());
+                    swprintf_s(row, L" > %-59s", lbl);
                 }
             } else {
                 if (g_ansi) {
-                    swprintf_s(row, L"\x1b[38;2;203;213;225m   %-59s\x1b[0m", labels[i].c_str());
+                    swprintf_s(row, L"\x1b[38;2;203;213;225m   %-59s\x1b[0m", lbl);
                 } else {
-                    swprintf_s(row, L"   %-59s", labels[i].c_str());
+                    swprintf_s(row, L"   %-59s", lbl);
                 }
             }
             print_box_line(row);
@@ -1559,6 +1632,9 @@ static int run_interactive_menu() {
             if (ipc_send(req, &r, 1500) && r.ok) {
                 wchar_t reasons[128]{};
                 pause_reason_to_text(r.pause_reason, reasons, ARRAYSIZE(reasons));
+                if (wcslen(reasons) > 46) {
+                    wcscpy_s(reasons + 43, ARRAYSIZE(reasons) - 43, L"...");
+                }
                 wchar_t short_file[64]{};
                 format_short_path(r.file, short_file, ARRAYSIZE(short_file), 50);
 
