@@ -1,0 +1,32 @@
+name: Build LE LIVE (Windows x64)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install LLVM-MinGW (UCRT)
+        shell: pwsh
+        run: |
+          winget install --id MartinStorsjo.LLVM-MinGW.UCRT --exact --silent --accept-source-agreements --accept-package-agreements
+
+      - name: Build lelive.exe
+        shell: pwsh
+        run: |
+          .\build.ps1
+
+      - name: Upload lelive.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lelive-windows-x64
+          path: build/lelive.exe

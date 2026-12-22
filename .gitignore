@@ -1,0 +1,25 @@
+# Build artifacts
+build/
+*.exe
+*.obj
+*.o
+*.pdb
+*.tmp
+*.tmp.mp4
+
+# Runtime logs, config, and local media
+*.log
+*.ini
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.wmv
+*.gif
+
+# Editor / OS files
+.vscode/
+.vs/
+.idea/
+Thumbs.db
+desktop.ini
